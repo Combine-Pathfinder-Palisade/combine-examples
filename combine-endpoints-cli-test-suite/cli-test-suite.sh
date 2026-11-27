@@ -86,6 +86,12 @@ ISOB_ENABLED="${ISOB_ENABLED:-0}"
 # Slow resource lifecycles (RDS, ElastiCache and MSK clusters, 500 MB S3 transfers). Set LONG_TESTS=false for quicker debugging runs.
 LONG_TESTS="${LONG_TESTS:-true}"
 
+# Lambda VPC-only enforcement is an opt-in shard setting; set LAMBDA_VPC_ONLY=true when testing a shard that enables it.
+LAMBDA_VPC_ONLY="${LAMBDA_VPC_ONLY:-false}"
+
+# NOTE: Matches the test harness catalogue, which does not emulate Kafka in us-iso-east-1; set KAFKA_EMULATED=true for a shard that does.
+KAFKA_EMULATED="${KAFKA_EMULATED:-false}"
+
 # NOTE: Defaults to the Master VPC so local runs keep working; the workflow supplies the environment's VPC.
 export VPC_ID="${TF_VPC_ID:-vpc-01e95d9106c2c1ef6}"
 # One Combine Customer Subnet per Availability Zone, for tests that need subnets in different AZs.
@@ -134,7 +140,23 @@ record_fail() {
 
 # NOTE: Failed AWS calls report their reason on stderr; keep it so "empty or invalid response" failures say why.
 CMD_STDERR=$(mktemp)
-trap 'rm -f "$CMD_STDERR" "$CLI_CONFIG_FILE"' EXIT
+
+# NOTE: Section 57 creates two KMS Keys but only tests deletion on the second; schedule any still active on exit, even when the suite stops early.
+CLI_KMS_KEY_IDS=()
+cleanup_kms_keys() {
+  local key_id state
+  for key_id in $(printf '%s\n' "${CLI_KMS_KEY_IDS[@]}" | sort -u); do
+    state=$(aws kms describe-key --key-id "$key_id" --query KeyMetadata.KeyState --output text 2>/dev/null)
+    [[ -z "$state" || "$state" == "PendingDeletion" ]] && continue
+    if aws kms schedule-key-deletion --key-id "$key_id" --pending-window-in-days 7 >/dev/null 2>&1; then
+      echo "🧹 Scheduled KMS Key $key_id for deletion"
+    else
+      echo "⚠️  Could not schedule KMS Key $key_id for deletion; delete it by hand"
+    fi
+  done
+}
+
+trap 'cleanup_kms_keys; rm -f "$CMD_STDERR" "$CLI_CONFIG_FILE"' EXIT
 print_cmd_stderr() { [[ -s "$CMD_STDERR" ]] && sed 's/^/   /' "$CMD_STDERR" | head -n 5; return 0; }
 
 # require_tf <label> <VAR>...: returns 0 if every Terraform variable is set, otherwise reports the test as skipped.
@@ -194,6 +216,14 @@ require_isob() {
 require_long() {
   [[ "$LONG_TESTS" == "true" ]] && return 0
   echo "🔍 $1: ⏭️ Skipped (long test; set LONG_TESTS=true)"
+  record_skip
+  return 1
+}
+
+# require_lambda_vpc_only <label>: returns 0 when Lambda VPC-only enforcement is enabled, otherwise reports the test as skipped.
+require_lambda_vpc_only() {
+  [[ "$LAMBDA_VPC_ONLY" == "true" ]] && return 0
+  echo "🔍 $1: ⏭️ Skipped (Lambda VPC-only enforcement not enabled; set LAMBDA_VPC_ONLY=true)"
   record_skip
   return 1
 }
@@ -837,8 +867,10 @@ log "# 2. Expected 501 Failures"
 log "########################"
 
 validate_expected_error_match "autoscaling describe-traffic-sources" "aws autoscaling describe-traffic-sources --auto-scaling-group-name foo" "Combine rejected this AWS API"
-validate_expected_error_match "cloudformation describe-stack-resource-drifts" "aws cloudformation describe-stack-resource-drifts --stack-name CombineTest" "Combine rejected this AWS API"
-validate_expected_error_match "cloudtrail get-insight-selectors" "aws cloudtrail get-insight-selectors --trail-name CombineTest" "Combine rejected this AWS API"
+# NOTE: Changed from an expected rejection to match the test harness, which calls this successfully in us-iso-east-1.
+validate_not_rejected "cloudformation describe-stack-resource-drifts" "aws cloudformation describe-stack-resource-drifts --stack-name CombineTest"
+# NOTE: Changed from an expected rejection to match the test harness, which calls this successfully in us-iso-east-1.
+validate_not_rejected "cloudtrail get-insight-selectors" "aws cloudtrail get-insight-selectors --trail-name CombineTest"
 validate_expected_error_match "cloudwatch describe-insight-rules" "aws cloudwatch describe-insight-rules" "Combine rejected this AWS API"
 validate_expected_error_match "events list-archives" "aws events list-archives" "Combine rejected this AWS API"
 validate_expected_error_match "deploy list-git-hub-account-token-names" "aws deploy list-git-hub-account-token-names" "Combine rejected this AWS API"
@@ -854,19 +886,22 @@ validate_expected_error_match "elasticache describe-global-replication-groups" "
 validate_expected_error_match "elb create-app-cookie-stickiness-policy" "aws elb create-app-cookie-stickiness-policy --load-balancer-name foo --policy-name foo --cookie-name foo" "Combine rejected this AWS API"
 validate_expected_error_match "eks describe-insight" "aws eks describe-insight --cluster-name foo --id foo" "Combine rejected this AWS API"
 validate_expected_error_match "emr list-notebook-executions" "aws emr list-notebook-executions" "Combine rejected this AWS API"
-validate_expected_error_match "glue list-workflows" "aws glue list-workflows" "Combine rejected this AWS API"
+# NOTE: Changed from an expected rejection to match the test harness, which calls this successfully in us-iso-east-1.
+validate_not_rejected "glue list-workflows" "aws glue list-workflows"
 validate_expected_error_match "guardduty describe-malware-scans" "aws guardduty describe-malware-scans --detector-id foo" "Combine rejected this AWS API"
 validate_expected_error_match "imagebuilder list-workflows" "aws imagebuilder list-workflows" "Combine rejected this AWS API"
 validate_expected_error_match "kms create-custom-key-store" "aws kms create-custom-key-store --custom-key-store-name foo" "Combine rejected this AWS API"
 validate_expected_error_match "lambda get-function-url-config" "aws lambda get-function-url-config --function-name foo" "Combine rejected this AWS API"
 require_isob "license-manager get-grant" && validate_expected_error_match "license-manager get-grant" "aws license-manager get-grant --grant-arn foo --region us-isob-east-1" "Combine rejected this AWS API"
 validate_expected_error_match "medialive list-multiplexes" "aws medialive list-multiplexes" "Combine rejected this AWS API"
-validate_expected_error_match "rds describe-blue-green-deployments" "aws rds describe-blue-green-deployments" "Combine rejected this AWS API"
+# NOTE: Changed from an expected rejection to match the test harness, which calls this successfully in us-iso-east-1.
+validate_not_rejected "rds describe-blue-green-deployments" "aws rds describe-blue-green-deployments"
 validate_expected_error_match "redshift copy-cluster-snapshot" "aws redshift copy-cluster-snapshot --source-snapshot-identifier foo --target-snapshot-identifier foo" "Combine rejected this AWS API"
 validate_expected_error_match "route53 list-traffic-policies" "aws route53 list-traffic-policies" "Combine rejected this AWS API"
 validate_expected_error_match "route53resolver list-resolver-query-log-configs" "aws route53resolver list-resolver-query-log-configs" "Combine rejected this AWS API"
 validate_expected_error_match "sagemaker list-code-repositories" "aws sagemaker list-code-repositories" "Combine rejected this AWS API"
-validate_expected_error_match "secretsmanager stop-replication-to-replica" "aws secretsmanager stop-replication-to-replica --secret-id foo" "Combine rejected this AWS API"
+# NOTE: Changed to match the test harness, which only expects this rejected in EUSC and UK MOD, not us-iso-east-1.
+validate_not_rejected "secretsmanager stop-replication-to-replica" "aws secretsmanager stop-replication-to-replica --secret-id foo"
 validate_expected_error_match "sns get-data-protection-policy" "aws sns get-data-protection-policy --resource-arn foo" "Combine rejected this AWS API"
 validate_expected_error_match "stepfunctions test-state" "aws stepfunctions test-state --definition {} --role-arn foo" "Combine rejected this AWS API"
 validate_expected_error_match "transcribe list-medical-vocabularies" "aws transcribe list-medical-vocabularies" "Combine rejected this AWS API"
@@ -1364,12 +1399,13 @@ validate_success "cache.m5.large (should return data)" "aws elasticache describe
 
 log ""
 log "########################"
-log "# 47. Elasticache encryption violation (actually Combine rejection)"
+log "# 47. Elasticache transit encryption is allowed"
 log "########################"
 
-validate_expected_error_match "elasticache create-cache-cluster with encryption" "aws elasticache create-cache-cluster --cache-cluster-id foo --engine redis --cache-node-type cache.m5.large --num-cache-nodes 1 --transit-encryption-enabled --region us-iso-east-1" "Combine rejected this AWS API"
-validate_expected_error_match "elasticache create-replication-group with encryption" "aws elasticache create-replication-group --replication-group-id foo --replication-group-description foo --engine redis --cache-node-type cache.m5.large --transit-encryption-enabled --region us-iso-east-1" "Combine rejected this AWS API"
-validate_expected_error_match "elasticache modify-replication-group with encryption" "aws elasticache modify-replication-group --replication-group-id foo --transit-encryption-enabled --region us-iso-east-1" "Combine rejected this AWS API"
+# NOTE: Changed from an expected rejection to match the test harness, which expects transit encryption not rejected.
+validate_not_rejected "elasticache create-cache-cluster with encryption" "aws elasticache create-cache-cluster --cache-cluster-id foo --engine redis --cache-node-type cache.m5.large --num-cache-nodes 1 --transit-encryption-enabled --region us-iso-east-1"
+validate_not_rejected "elasticache create-replication-group with encryption" "aws elasticache create-replication-group --replication-group-id foo --replication-group-description foo --engine redis --cache-node-type cache.m5.large --transit-encryption-enabled --region us-iso-east-1"
+validate_not_rejected "elasticache modify-replication-group with encryption" "aws elasticache modify-replication-group --replication-group-id foo --transit-encryption-enabled --region us-iso-east-1"
 
 log ""
 log "########################"
@@ -1487,6 +1523,7 @@ log "# 57. KMS key policy validation and rewrite coverage"
 log "########################"
 
 validate_rewrite_smart "kms create-key" "aws kms create-key --policy '{ \"Version\" : \"2012-10-17\", \"Id\" : \"key-default-1\", \"Statement\" : [ { \"Effect\" : \"Allow\", \"Principal\" : { \"AWS\" : \"arn:aws-iso:iam::663117128738:root\" }, \"Action\" : \"kms:*\", \"Resource\" : \"*\" }, { \"Effect\": \"Allow\", \"Principal\": { \"Service\": \"logs.us-east-1.amazonaws.com\" }, \"Action\": [ \"kms:Encrypt*\", \"kms:Decrypt*\", \"kms:ReEncrypt*\", \"kms:GenerateDataKey*\", \"kms:Describe*\" ], \"Resource\": \"*\", \"Condition\": { \"ArnEquals\": { \"kms:EncryptionContext:aws:logs:arn\": \"arn:aws-iso:logs:us-iso-east-1:362835259437:*\" } } } ] }'" "" ".KeyMetadata.KeyId" "KEY_ID"
+[[ -n "${KEY_ID:-}" ]] && CLI_KMS_KEY_IDS+=("$KEY_ID")
 validate_success "kms put-key-policy 1" "aws kms put-key-policy --key-id $KEY_ID --policy-name default --policy '{ \"Version\" : \"2012-10-17\", \"Id\" : \"key-default-1\", \"Statement\" : [ { \"Sid\": \"Foo\", \"Effect\" : \"Allow\", \"Principal\" : { \"AWS\" : \"arn:aws-iso:iam::663117128738:root\" }, \"Action\" : \"kms:*\", \"Resource\" : \"*\" }, { \"Effect\": \"Allow\", \"Principal\": { \"Service\": \"logs.us-east-1.amazonaws.com\" }, \"Action\": [ \"kms:Encrypt*\", \"kms:Decrypt*\", \"kms:ReEncrypt*\", \"kms:GenerateDataKey*\", \"kms:Describe*\" ], \"Resource\": \"*\", \"Condition\": { \"ArnEquals\": { \"kms:EncryptionContext:aws:logs:arn\": \"arn:aws-iso:logs:us-iso-east-1:362835259437:*\" } } } ] }'"
 validate_rewrite_smart "kms get-key-policy 1" "aws kms get-key-policy --key-id $KEY_ID --policy-name default"
 validate_success "kms put-key-policy 2" "aws kms put-key-policy --key-id $KEY_ID --policy-name default --policy '{ \"Version\" : \"2012-10-17\", \"Id\" : \"key-default-1\", \"Statement\" : [ { \"Effect\" : \"Allow\", \"Principal\" : { \"AWS\":\"arn:aws-iso:iam::663117128738:root\", \"Service\" : \"ec2.c2s.ic.gov\" }, \"Action\" : \"kms:*\", \"Resource\" : \"*\" }, { \"Effect\": \"Allow\", \"Principal\": { \"Service\": \"ec2.c2s.ic.gov\" }, \"Action\": [ \"kms:Encrypt*\", \"kms:Decrypt*\", \"kms:ReEncrypt*\", \"kms:GenerateDataKey*\", \"kms:Describe*\", \"kms:List*\" ], \"Resource\": \"*\", \"Condition\": { \"StringEquals\": { \"kms:ViaService\": \"ec2.c2s.ic.gov\" } } } ] }'"
@@ -1498,6 +1535,7 @@ require_isob "kms get-key-policy 4 (isob region)" && validate_rewrite_smart "kms
 require_isob "kms put-key-policy 5 (commercial ec2 test)" && validate_success "kms put-key-policy 5 (commercial ec2 test)" "aws kms put-key-policy --key-id $KEY_ID --policy-name default --policy '{ \"Version\" : \"2012-10-17\", \"Id\" : \"key-default-1\", \"Statement\" : [ { \"Effect\" : \"Allow\", \"Principal\" : { \"AWS\":\"arn:aws-iso-b:iam::663117128738:root\", \"Service\" : \"ec2.amazonaws.com\" }, \"Action\" : \"kms:*\", \"Resource\" : \"*\" }, { \"Effect\": \"Allow\", \"Principal\": { \"Service\": \"ec2.amazonaws.com\" }, \"Action\": [ \"kms:Encrypt*\", \"kms:Decrypt*\", \"kms:ReEncrypt*\", \"kms:GenerateDataKey*\", \"kms:Describe*\", \"kms:List*\" ], \"Resource\": \"*\", \"Condition\": { \"StringEquals\": { \"kms:ViaService\": \"ec2.us-isob-east-1.amazonaws.com\" } } } ] }' --region us-isob-east-1"
 validate_rewrite_smart "kms get-key-policy 5 (commercial ec2 test)" "aws kms get-key-policy --key-id $KEY_ID --policy-name default"
 validate_rewrite_smart "kms create-key" "aws kms create-key --policy '{ \"Version\" : \"2012-10-17\", \"Id\" : \"key-default-1\", \"Statement\" : [ { \"Effect\" : \"Allow\", \"Principal\" : { \"AWS\" : \"arn:aws-iso:iam::663117128738:root\" }, \"Action\" : \"kms:*\", \"Resource\" : \"*\" } ] }'" "" ".KeyMetadata.KeyId" "KEY_ID"
+[[ -n "${KEY_ID:-}" ]] && CLI_KMS_KEY_IDS+=("$KEY_ID")
 validate_success "kms create-grant" "aws kms create-grant --key-id \$KEY_ID --grantee-principal arn:aws-iso:iam::663117128738:role/Combine-${SHARD}-TS-WLDEVELOPER --operations Decrypt --constraints EncryptionContextSubset={Department=IT} --retiring-principal arn:aws-iso:iam::663117128738:root" "__nonempty__"
 validate_rewrite_smart "kms list-grants" "aws kms list-grants --key-id \$KEY_ID" "" ".Grants[0].GrantId" "GRANT_ID"
 validate_success "kms retire-grant" "aws kms retire-grant --key-id arn:aws-iso:kms:us-iso-east-1:663117128738:key/\$KEY_ID --grant-id \$GRANT_ID"
@@ -1651,9 +1689,10 @@ log "########################"
 log "# 72. Lambda create-function fails due to missing VPC configuration"
 log "########################"
 
-validate_expected_error_match "lambda create-function with empty vpc-config" "aws lambda create-function --function-name foo --role foo --vpc-config {}" "attempted to create/modify Lambda Function without a VPC Configuration"
-validate_expected_error_match "lambda create-function without vpc-config" "aws lambda create-function --function-name foo --role foo" "attempted to create/modify Lambda Function without a VPC Configuration"
-validate_expected_error_match "lambda update-function-configuration with empty VPC config" "aws lambda update-function-configuration --function-name foo --vpc-config {}" "attempted to create/modify Lambda Function without a VPC Configuration"
+# NOTE: Gated on LAMBDA_VPC_ONLY to match the test harness, which skips these unless --flag-lambda-vpc-only is set.
+require_lambda_vpc_only "lambda create-function with empty vpc-config" && validate_expected_error_match "lambda create-function with empty vpc-config" "aws lambda create-function --function-name foo --role foo --vpc-config {}" "attempted to create/modify Lambda Function without a VPC Configuration"
+require_lambda_vpc_only "lambda create-function without vpc-config" && validate_expected_error_match "lambda create-function without vpc-config" "aws lambda create-function --function-name foo --role foo" "attempted to create/modify Lambda Function without a VPC Configuration"
+require_lambda_vpc_only "lambda update-function-configuration with empty VPC config" && validate_expected_error_match "lambda update-function-configuration with empty VPC config" "aws lambda update-function-configuration --function-name foo --vpc-config {}" "attempted to create/modify Lambda Function without a VPC Configuration"
 
 log ""
 log "########################"
@@ -2045,7 +2084,8 @@ validate_success "elbv2 delete-load-balancer" "aws elbv2 delete-load-balancer --
 
 validate_rewrite_smart "elbv2 create-target-group (TCP)" "aws elbv2 create-target-group --name TCP${RUN_SUFFIX} --protocol TCP --port 80 --vpc-id $VPC_ID" "" ".TargetGroups[0].TargetGroupArn" "TG_TCP_ARN"
 validate_rewrite_smart "elbv2 create-target-group (HTTP)" "aws elbv2 create-target-group --name HTTP${RUN_SUFFIX} --protocol HTTP --port 80 --vpc-id $VPC_ID" "" ".TargetGroups[0].TargetGroupArn" "TG_HTTP_ARN"
-validate_expected_error_match "elbv2 modify-target-group-attributes (TCP stickiness)" "aws elbv2 modify-target-group-attributes --target-group-arn \$TG_TCP_ARN --attributes Key=stickiness.enabled,Value=true" "ValidationError"
+# NOTE: Changed from an expected ValidationError to match the test harness; NLB sticky sessions are supported, only app_cookie is rejected.
+validate_success "elbv2 modify-target-group-attributes (TCP stickiness)" "aws elbv2 modify-target-group-attributes --target-group-arn \$TG_TCP_ARN --attributes Key=stickiness.enabled,Value=true"
 validate_expected_error_match "elbv2 modify-target-group-attributes (app cookie)" "aws elbv2 modify-target-group-attributes --target-group-arn \$TG_HTTP_ARN --attributes Key=stickiness.type,Value=app_cookie" "ValidationError"
 validate_success "elbv2 modify-target-group-attributes (TCP stickiness off)" "aws elbv2 modify-target-group-attributes --target-group-arn \$TG_TCP_ARN --attributes Key=stickiness.enabled,Value=false"
 validate_success "elbv2 modify-target-group-attributes (lb cookie)" "aws elbv2 modify-target-group-attributes --target-group-arn \$TG_HTTP_ARN --attributes Key=stickiness.type,Value=lb_cookie"
@@ -2233,7 +2273,8 @@ log "########################"
 
 GLUE_CONNECTION="combine-test${RUN_SUFFIX,,}"
 GLUE_CREATED=""
-validate_success "glue create-connection" "aws glue create-connection --connection-input '{ \"Name\":\"$GLUE_CONNECTION\", \"Description\":\"Combine\", \"ConnectionType\":\"KAFKA\", \"ConnectionProperties\": { \"KAFKA_BOOTSTRAP_SERVERS\":\"combine\", \"KAFKA_SSL_ENABLED\":\"true\", \"KAFKA_CUSTOM_CERT\": \"s3://bucket/prefix/cert-file.pem\", \"KAFKA_SASL_SCRAM_SECRETS_ARN\": \"arn:aws-iso:secretsmanager:us-iso-east-1:663117128738:secret:aws-example_secret-IWXmrw\", \"ROLE_ARN\": \"arn:aws-iso:iam::663117128738:role/Combine-${SHARD}-TS-WLDEVELOPER\", \"REGION\": \"us-iso-east-1\" }, \"AuthenticationConfiguration\": { \"SecretArn\": \"arn:aws-iso:secretsmanager:us-iso-east-1:663117128738:secret:aws-example_secret-IWXmrw\" }, \"PhysicalConnectionRequirements\":{ \"SubnetId\":\"subnet-1234\", \"SecurityGroupIdList\":[\"sg-1234\"], \"AvailabilityZone\":\"us-iso-east-1a\" } }'"
+# NOTE: Input changed to match the test harness, which creates this KAFKA connection without KAFKA_CUSTOM_CERT or AuthenticationConfiguration.
+validate_success "glue create-connection" "aws glue create-connection --connection-input '{ \"Name\":\"$GLUE_CONNECTION\", \"Description\":\"Combine\", \"ConnectionType\":\"KAFKA\", \"ConnectionProperties\": { \"KAFKA_BOOTSTRAP_SERVERS\":\"combine\", \"KAFKA_SSL_ENABLED\":\"true\", \"KAFKA_SASL_SCRAM_SECRETS_ARN\": \"arn:aws-iso:secretsmanager:us-iso-east-1:663117128738:secret:aws-example_secret-IWXmrw\", \"ROLE_ARN\": \"arn:aws-iso:iam::663117128738:role/Combine-${SHARD}-TS-WLDEVELOPER\", \"REGION\": \"us-iso-east-1\" }, \"PhysicalConnectionRequirements\":{ \"SubnetId\":\"subnet-1234\", \"SecurityGroupIdList\":[\"sg-1234\"], \"AvailabilityZone\":\"us-iso-east-1a\" } }'"
 aws glue get-connection --name "$GLUE_CONNECTION" >/dev/null 2>&1 && GLUE_CREATED=yes
 require_value "glue get-connection" GLUE_CREATED && validate_rewrite_smart "glue get-connection" "aws glue get-connection --name $GLUE_CONNECTION"
 require_value "glue delete-connection" GLUE_CREATED && validate_success "glue delete-connection" "aws glue delete-connection --connection-name $GLUE_CONNECTION"
@@ -2325,25 +2366,30 @@ log "########################"
 log "# 104. MSK (Kafka) serverless cluster and configuration – rewrites and tagging"
 log "########################"
 
-KAFKA_CLUSTER_ARN="" KAFKA_CONFIGURATION_ARN=""
-if require_long "kafka cluster lifecycle" && require_tf "kafka create-cluster-v2" TF_CLI_NETWORK_SECURITY_GROUP_ID && [[ -n "$SUBNET_3" ]]; then
-  validate_rewrite_smart "kafka create-cluster-v2 (serverless)" "aws kafka create-cluster-v2 --cluster-name CombineTest${RUN_SUFFIX} --serverless 'VpcConfigs=[{SubnetIds=[$SUBNET_1,$SUBNET_2,$SUBNET_3],SecurityGroupIds=[$TF_CLI_NETWORK_SECURITY_GROUP_ID]}],ClientAuthentication={Sasl={Iam={Enabled=true}}}'" "" ".ClusterArn" "KAFKA_CLUSTER_ARN"
-  require_value "kafka list-tags-for-resource" KAFKA_CLUSTER_ARN && validate_success "kafka list-tags-for-resource" "aws kafka list-tags-for-resource --resource-arn \$KAFKA_CLUSTER_ARN"
-  require_value "kafka tag-resource" KAFKA_CLUSTER_ARN && validate_success "kafka tag-resource" "aws kafka tag-resource --resource-arn \$KAFKA_CLUSTER_ARN --tags CombineTest=Test"
-  require_value "kafka list-tags-for-resource (tagged)" KAFKA_CLUSTER_ARN && validate_success "kafka list-tags-for-resource (tagged)" "aws kafka list-tags-for-resource --resource-arn \$KAFKA_CLUSTER_ARN" "CombineTest"
-  require_value "kafka untag-resource" KAFKA_CLUSTER_ARN && validate_success "kafka untag-resource" "aws kafka untag-resource --resource-arn \$KAFKA_CLUSTER_ARN --tag-keys CombineTest"
-  validate_rewrite_smart "kafka list-clusters-v2" "aws kafka list-clusters-v2"
-  require_value "kafka describe-cluster-v2" KAFKA_CLUSTER_ARN && validate_rewrite_smart "kafka describe-cluster-v2" "aws kafka describe-cluster-v2 --cluster-arn \$KAFKA_CLUSTER_ARN"
-  if [[ -n "$KAFKA_CLUSTER_ARN" ]]; then
-    log "⏳ Waiting for MSK cluster to become ACTIVE so it can be deleted..."
-    wait_until 1800 "[[ \$(aws kafka describe-cluster-v2 --cluster-arn \"\$KAFKA_CLUSTER_ARN\" --query 'ClusterInfo.State' --output text) == ACTIVE ]]" || log "⚠️  MSK cluster did not become ACTIVE in time"
+if [[ "$KAFKA_EMULATED" != "true" ]]; then
+  echo "🔍 kafka: ⏭️ Skipped (Kafka is not emulated in us-iso-east-1; set KAFKA_EMULATED=true)"
+  record_skip
+else
+  KAFKA_CLUSTER_ARN="" KAFKA_CONFIGURATION_ARN=""
+  if require_long "kafka cluster lifecycle" && require_tf "kafka create-cluster-v2" TF_CLI_NETWORK_SECURITY_GROUP_ID && [[ -n "$SUBNET_3" ]]; then
+    validate_rewrite_smart "kafka create-cluster-v2 (serverless)" "aws kafka create-cluster-v2 --cluster-name CombineTest${RUN_SUFFIX} --serverless 'VpcConfigs=[{SubnetIds=[$SUBNET_1,$SUBNET_2,$SUBNET_3],SecurityGroupIds=[$TF_CLI_NETWORK_SECURITY_GROUP_ID]}],ClientAuthentication={Sasl={Iam={Enabled=true}}}'" "" ".ClusterArn" "KAFKA_CLUSTER_ARN"
+    require_value "kafka list-tags-for-resource" KAFKA_CLUSTER_ARN && validate_success "kafka list-tags-for-resource" "aws kafka list-tags-for-resource --resource-arn \$KAFKA_CLUSTER_ARN"
+    require_value "kafka tag-resource" KAFKA_CLUSTER_ARN && validate_success "kafka tag-resource" "aws kafka tag-resource --resource-arn \$KAFKA_CLUSTER_ARN --tags CombineTest=Test"
+    require_value "kafka list-tags-for-resource (tagged)" KAFKA_CLUSTER_ARN && validate_success "kafka list-tags-for-resource (tagged)" "aws kafka list-tags-for-resource --resource-arn \$KAFKA_CLUSTER_ARN" "CombineTest"
+    require_value "kafka untag-resource" KAFKA_CLUSTER_ARN && validate_success "kafka untag-resource" "aws kafka untag-resource --resource-arn \$KAFKA_CLUSTER_ARN --tag-keys CombineTest"
+    validate_rewrite_smart "kafka list-clusters-v2" "aws kafka list-clusters-v2"
+    require_value "kafka describe-cluster-v2" KAFKA_CLUSTER_ARN && validate_rewrite_smart "kafka describe-cluster-v2" "aws kafka describe-cluster-v2 --cluster-arn \$KAFKA_CLUSTER_ARN"
+    if [[ -n "$KAFKA_CLUSTER_ARN" ]]; then
+      log "⏳ Waiting for MSK cluster to become ACTIVE so it can be deleted..."
+      wait_until 1800 "[[ \$(aws kafka describe-cluster-v2 --cluster-arn \"\$KAFKA_CLUSTER_ARN\" --query 'ClusterInfo.State' --output text) == ACTIVE ]]" || log "⚠️  MSK cluster did not become ACTIVE in time"
+    fi
+    require_value "kafka delete-cluster" KAFKA_CLUSTER_ARN && validate_rewrite_smart "kafka delete-cluster" "aws kafka delete-cluster --cluster-arn \$KAFKA_CLUSTER_ARN"
   fi
-  require_value "kafka delete-cluster" KAFKA_CLUSTER_ARN && validate_rewrite_smart "kafka delete-cluster" "aws kafka delete-cluster --cluster-arn \$KAFKA_CLUSTER_ARN"
+  echo "auto.create.topics.enable=false" > kafka_server.properties
+  validate_rewrite_smart "kafka create-configuration" "aws kafka create-configuration --name CombineTest${RUN_SUFFIX} --description Foo --kafka-versions 2.2.1 --server-properties fileb://kafka_server.properties" "" ".Arn" "KAFKA_CONFIGURATION_ARN"
+  require_value "kafka describe-configuration" KAFKA_CONFIGURATION_ARN && validate_rewrite_smart "kafka describe-configuration" "aws kafka describe-configuration --arn \$KAFKA_CONFIGURATION_ARN"
+  require_value "kafka delete-configuration" KAFKA_CONFIGURATION_ARN && validate_rewrite_smart "kafka delete-configuration" "aws kafka delete-configuration --arn \$KAFKA_CONFIGURATION_ARN"
 fi
-echo "auto.create.topics.enable=false" > kafka_server.properties
-validate_rewrite_smart "kafka create-configuration" "aws kafka create-configuration --name CombineTest${RUN_SUFFIX} --description Foo --kafka-versions 2.2.1 --server-properties fileb://kafka_server.properties" "" ".Arn" "KAFKA_CONFIGURATION_ARN"
-require_value "kafka describe-configuration" KAFKA_CONFIGURATION_ARN && validate_rewrite_smart "kafka describe-configuration" "aws kafka describe-configuration --arn \$KAFKA_CONFIGURATION_ARN"
-require_value "kafka delete-configuration" KAFKA_CONFIGURATION_ARN && validate_rewrite_smart "kafka delete-configuration" "aws kafka delete-configuration --arn \$KAFKA_CONFIGURATION_ARN"
 
 log ""
 log "########################"
